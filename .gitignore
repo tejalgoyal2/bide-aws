@@ -23,7 +23,7 @@ backend.hcl
 /dist/
 /bin/
 *.zip
-bootstrap
+/cmd/*/bootstrap
 
 # Local data: recorded feeds and parity runs can be large.
 /data/
