@@ -1,0 +1,37 @@
+# Secrets and real values never enter this repo.
+*.tfvars
+*.tfvars.json
+!*.example.tfvars
+.env
+.env.*
+*.pem
+*.key
+credentials
+.aws/
+
+# Terraform working files and state (state holds account IDs and ARNs).
+.terraform/
+.terraform.lock.hcl.bak
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+backend.hcl
+
+# Build output.
+/dist/
+/bin/
+*.zip
+bootstrap
+
+# Local data: recorded feeds and parity runs can be large.
+/data/
+parity/out/
+parity/node_modules/
+
+.DS_Store
+.idea/
+.vscode/
+
+parity/reference/pipeline/out/

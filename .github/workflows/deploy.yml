@@ -1,0 +1,51 @@
+name: deploy
+# build -> test -> staging (apply + smoke test) -> approval -> prod (apply + smoke test)
+#
+# The binaries are built once and the same artifact is promoted to both
+# environments. Each environment assumes its own AWS role through OIDC; the
+# role ARNs and the state bucket are environment secrets, and prod's
+# environment requires a reviewer's approval before its job starts.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: make build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/*/bootstrap
+          retention-days: 7
+
+  staging:
+    needs: build
+    uses: ./.github/workflows/apply.yml
+    with:
+      environment: staging
+    secrets: inherit
+
+  prod:
+    needs: staging
+    uses: ./.github/workflows/apply.yml
+    with:
+      environment: prod
+    secrets: inherit

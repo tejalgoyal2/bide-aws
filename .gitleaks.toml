@@ -1,0 +1,18 @@
+# gitleaks defaults, plus rules for what this repo must never hold.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "aws-account-id-in-arn"
+description = "An ARN with a real 12-digit AWS account ID"
+regex = '''arn:aws[a-z-]*:[a-z0-9-]+:[a-z0-9-]*:\d{12}:'''
+
+[[rules]]
+id = "aws-account-id-assignment"
+description = "A 12-digit AWS account ID assigned to a variable"
+regex = '''(?i)account[_-]?id\s*[:=]\s*["']?\d{12}'''
+
+[[rules]]
+id = "email-address"
+description = "A personal email address"
+regex = '''[A-Za-z0-9._%+-]+@(gmail|outlook|hotmail|yahoo|icloud|proton|uvic)\.[a-z.]+'''
