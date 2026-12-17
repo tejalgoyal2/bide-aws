@@ -16,8 +16,8 @@ locals {
 
 data "aws_iam_policy_document" "trust" {
   for_each = merge(
-    { for e in local.envs : e => "repo:${var.github_repo}:environment:${e}" },
-    { plan = "repo:${var.github_repo}:pull_request" },
+    { for e in local.envs : e => "${var.github_sub_prefix}:environment:${e}" },
+    { plan = "${var.github_sub_prefix}:pull_request" },
   )
   statement {
     actions = ["sts:AssumeRoleWithWebIdentity"]
