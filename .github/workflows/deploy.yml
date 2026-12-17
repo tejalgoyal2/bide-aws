@@ -38,6 +38,11 @@ jobs:
 
   staging:
     needs: build
+    # A called workflow gets no more than its caller grants: the OIDC token
+    # permission has to be given here as well.
+    permissions:
+      id-token: write
+      contents: read
     uses: ./.github/workflows/apply.yml
     with:
       environment: staging
@@ -45,6 +50,11 @@ jobs:
 
   prod:
     needs: staging
+    # A called workflow gets no more than its caller grants: the OIDC token
+    # permission has to be given here as well.
+    permissions:
+      id-token: write
+      contents: read
     uses: ./.github/workflows/apply.yml
     with:
       environment: prod

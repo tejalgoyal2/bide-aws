@@ -5,7 +5,7 @@ Everything after this deploys from GitHub Actions.
 ## 1. Sign in without creating access keys
 
 ```bash
-aws login --region ca-central-1      # opens the browser; short-lived credentials only
+aws login --region us-east-2      # opens the browser; short-lived credentials only
 aws sts get-caller-identity
 ```
 

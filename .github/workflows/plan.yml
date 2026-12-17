@@ -25,7 +25,7 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.PLAN_ROLE_ARN }}
-          aws-region: ca-central-1
+          aws-region: us-east-2
           mask-aws-account-id: true
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:

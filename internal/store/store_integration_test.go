@@ -43,7 +43,7 @@ func dynamoLocal(t *testing.T) *dynamodb.Client {
 		t.Fatal(err)
 	}
 	db := dynamodb.New(dynamodb.Options{
-		Region:       "ca-central-1",
+		Region:       "us-east-2",
 		BaseEndpoint: aws.String(ep),
 		Credentials:  credentials.NewStaticCredentialsProvider("local", "local", ""),
 	})

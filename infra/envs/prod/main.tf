@@ -8,14 +8,14 @@ terraform {
   }
   backend "s3" {
     key          = "prod/terraform.tfstate"
-    region       = "ca-central-1"
+    region       = "us-east-2"
     encrypt      = true
     use_lockfile = true
   }
 }
 
 provider "aws" {
-  region = "ca-central-1"
+  region = "us-east-2"
   default_tags {
     tags = { project = "bide-aws", managed_by = "terraform", env = "prod" }
   }
