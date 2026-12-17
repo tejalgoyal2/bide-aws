@@ -54,11 +54,13 @@ Everything is sized to the AWS always-free tier, and two budgets watch it (see `
 
 | Resource | Use | Always-free limit |
 |---|---|---|
-| Lambda compute | ingest ≈ 0.125 GB × ~52 s × 43,200 runs ≈ 281k GB-s/month, plus scoring ≈ 7k | 400k GB-s |
+| Lambda compute | ingest ≈ 0.125 GB × ~52 s × 43,200 runs ≈ 281k GB-s/month, plus scoring ≈ 0.5 GB × ~10 min × 30 ≈ 9k | 400k GB-s |
 | Lambda requests | ≈ 44k/month | 1M |
 | DynamoDB | 22 read and 22 write units provisioned (prod 20, staging 2); about 2 GB stored | 25 RCU, 25 WCU, 25 GB |
 | CloudWatch | 8 custom metrics, 7 alarms, 1 dashboard | 10, 10, 3 |
 | EventBridge Scheduler | ≈ 44k invocations/month | 14M |
+
+The scorer runs in 512 MB, the most this account's functions may use. A day holds about three million scored predictions, so it stores what one trip's predictions in one snapshot share once, re-reads each trip-update snapshot instead of keeping it expanded, and keeps snapshots gzipped until it reads them. On the same data that cut peak memory from 608 MB to 113 MB with byte-identical output.
 
 On-demand DynamoDB would have been simpler, but the always-free tier covers only provisioned capacity. So the nightly read of a whole day (about 9k read units) is throttled to 20 units a second on purpose, and the scorer retries with backoff until it's done.
 

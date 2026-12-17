@@ -55,7 +55,7 @@ func main() {
 			if err != nil {
 				return nil, err
 			}
-			return score.Gunzip(snaps)
+			return score.FromStore(snaps), nil
 		}
 		vp, err := read(store.Vehicles)
 		if err != nil {

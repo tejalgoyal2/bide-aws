@@ -34,11 +34,13 @@ import (
 	"github.com/tejalgoyal2/bide-aws/internal/svcday"
 )
 
-// Snapshot is one recorded feed snapshot: its feed timestamp and its body,
-// already gunzipped (raw protobuf for vehicles, compact JSON for trips).
+// Snapshot is one recorded feed snapshot: its feed timestamp and its gzipped
+// body (raw protobuf for vehicles, compact JSON for trips). Bodies stay gzipped
+// until Day reads them, one at a time: a day of them unzipped is several times
+// the 512 MB a function gets.
 type Snapshot struct {
-	TS   int64
-	Body []byte
+	TS int64
+	Z  []byte
 }
 
 // Stats summarise one predictor's errors (predicted minus actual, seconds).
@@ -116,7 +118,6 @@ type report struct {
 	t, seq int64
 	status int32
 	known  int64
-	route  string
 }
 
 type arrival struct {
@@ -125,17 +126,35 @@ type arrival struct {
 }
 
 type snapTrip struct {
-	tripID string
-	stops  []int64
+	tripID, routeID string
+	stops           []int64
 }
 
-// events are flat columns: a full day holds millions of them.
+// events are flat columns, one row per scored prediction: a full day holds
+// about three million, and the scorer runs in 512 MB. What one trip's
+// predictions in one snapshot share (when they were made, what bide knew then,
+// the feed's clock offset, the route) is stored once, in a group; a row keeps
+// only its own arrival, prediction, timetable time and hour.
 type events struct {
-	A, made, official, sched, off, h, prevA, prevSched, nextSched []float64
-	hour                                                          []int
-	route                                                         []string
-	has                                                           []bool
+	A, official, sched []float64
+	group              []int32
+	hour               []int8
+	groups             []group
+	routes             []string // in order of first appearance
 }
+
+type group struct {
+	made, off, prevA, prevSched, nextSched float64
+	has                                    bool
+	route                                  int32
+}
+
+func (ev *events) g(i int) *group     { return &ev.groups[ev.group[i]] }
+func (ev *events) made(i int) float64 { return ev.groups[ev.group[i]].made }
+func (ev *events) off(i int) float64  { return ev.groups[ev.group[i]].off }
+
+// h is how far ahead of the arrival the prediction was made, in seconds.
+func (ev *events) h(i int) float64 { return ev.A[i] - ev.made(i) }
 
 // Day scores one service day. vp and tu must be in feed-timestamp order.
 // It returns nil when nothing was recorded for the day.
@@ -152,7 +171,11 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 	obs := map[string][]report{}
 	var obsOrder []string
 	for _, row := range vp {
-		_, vs, err := feed.DecodeVehicles(row.Body)
+		body, err := feed.Gunzip(row.Z)
+		if err != nil {
+			return nil, fmt.Errorf("vehicle snapshot %d: %w", row.TS, err)
+		}
+		_, vs, err := feed.DecodeVehicles(body)
 		if err != nil {
 			return nil, fmt.Errorf("vehicle snapshot %d: %w", row.TS, err)
 		}
@@ -170,22 +193,25 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 			if n := len(list); n > 0 && list[n-1].t == v.TS {
 				continue
 			}
-			obs[v.TripID] = append(list, report{t: v.TS, seq: v.Seq, status: v.Status, known: row.TS, route: v.RouteID})
+			obs[v.TripID] = append(list, report{t: v.TS, seq: v.Seq, status: v.Status, known: row.TS})
 		}
 	}
 
 	// Trip updates, expanded: per snapshot, per trip, [seq, time, delay] triples.
-	sched := map[string]map[int64]int64{} // trip -> seq -> scheduled time
-	tripRoute := map[string]string{}
+	// A day of them expanded doesn't fit in memory, so each snapshot is expanded
+	// twice: here for the timetable, and again below for its events.
 	type snapshot struct {
 		ts    int64
 		trips []snapTrip
 	}
-	snaps := make([]snapshot, 0, len(tu))
-	for _, row := range tu {
-		trips, err := feed.ParseCompact(row.Body)
+	expand := func(row Snapshot) (snapshot, error) {
+		body, err := feed.Gunzip(row.Z)
 		if err != nil {
-			return nil, fmt.Errorf("trip snapshot %d: %w", row.TS, err)
+			return snapshot{}, fmt.Errorf("trip snapshot %d: %w", row.TS, err)
+		}
+		trips, err := feed.ParseCompact(body)
+		if err != nil {
+			return snapshot{}, fmt.Errorf("trip snapshot %d: %w", row.TS, err)
 		}
 		s := snapshot{ts: row.TS}
 		for _, t := range trips {
@@ -194,12 +220,6 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 			if t.StartDate != "" && t.StartDate != service {
 				continue
 			}
-			tripRoute[t.TripID] = t.RouteID
-			sm := sched[t.TripID]
-			if sm == nil {
-				sm = map[int64]int64{}
-				sched[t.TripID] = sm
-			}
 			stops := make([]int64, 0, len(t.Deltas))
 			var sq, tm, dl int64
 			for i := 0; i+2 < len(t.Deltas); i += 3 {
@@ -207,11 +227,29 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 				tm += t.Deltas[i+1]
 				dl += t.Deltas[i+2]
 				stops = append(stops, sq, tm, dl)
-				sm[sq] = tm - dl
 			}
-			s.trips = append(s.trips, snapTrip{tripID: t.TripID, stops: stops})
+			s.trips = append(s.trips, snapTrip{tripID: t.TripID, routeID: t.RouteID, stops: stops})
 		}
-		snaps = append(snaps, s)
+		return s, nil
+	}
+	sched := map[string]map[int64]int64{} // trip -> seq -> scheduled time
+	tripRoute := map[string]string{}
+	for _, row := range tu {
+		s, err := expand(row)
+		if err != nil {
+			return nil, err
+		}
+		for _, st := range s.trips {
+			tripRoute[st.tripID] = st.routeID
+			sm := sched[st.tripID]
+			if sm == nil {
+				sm = map[int64]int64{}
+				sched[st.tripID] = sm
+			}
+			for i := 0; i+2 < len(st.stops); i += 3 {
+				sm[st.stops[i]] = st.stops[i+1] - st.stops[i+2]
+			}
+		}
 	}
 
 	arrivals := map[string]map[int64]arrival{}
@@ -289,7 +327,12 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 
 	blank, offsetSnaps := 0, 0
 	var ev events
-	for _, s := range snaps {
+	routeIdx := map[string]int32{}
+	for _, row := range tu {
+		s, err := expand(row)
+		if err != nil {
+			return nil, err
+		}
 		off := clockOffset(s)
 		if off != 0 {
 			offsetSnaps++
@@ -315,6 +358,7 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 					nSeq, nS = seq, float64(t)
 				}
 			}
+			gi := int32(-1)
 			for i := 0; i+2 < len(st.stops); i += 3 {
 				seq := st.stops[i]
 				a, ok := arr[seq]
@@ -335,61 +379,72 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 					blank++
 					continue
 				}
+				if gi < 0 {
+					r := tripRoute[st.tripID]
+					if r == "" {
+						r = "?"
+					}
+					ri, ok := routeIdx[r]
+					if !ok {
+						ri = int32(len(ev.routes))
+						routeIdx[r] = ri
+						ev.routes = append(ev.routes, r)
+					}
+					gi = int32(len(ev.groups))
+					ev.groups = append(ev.groups, group{made: float64(s.ts), off: off, prevA: pA, prevSched: pS, nextSched: nS, has: pj >= 0, route: ri})
+				}
 				ev.A = append(ev.A, a.a)
-				ev.made = append(ev.made, float64(s.ts))
 				ev.official = append(ev.official, float64(pt))
 				ev.sched = append(ev.sched, float64(pt-st.stops[i+2]))
-				ev.off = append(ev.off, off)
-				ev.h = append(ev.h, h)
-				ev.hour = append(ev.hour, svcday.LocalHour(a.a))
-				r := tripRoute[st.tripID]
-				if r == "" {
-					r = "?"
-				}
-				ev.route = append(ev.route, r)
-				ev.has = append(ev.has, pj >= 0)
-				ev.prevA = append(ev.prevA, pA)
-				ev.prevSched = append(ev.prevSched, pS)
-				ev.nextSched = append(ev.nextSched, nS)
+				ev.group = append(ev.group, gi)
+				ev.hour = append(ev.hour, int8(svcday.LocalHour(a.a)))
 			}
 		}
 	}
 	n := len(ev.A)
 
 	bide := func(i int, p model.Params) float64 {
-		o := ev.off[i]
+		g := ev.g(i)
+		o := g.off
 		next := 0.0
-		if ev.nextSched[i] != 0 {
-			next = ev.nextSched[i] + o
+		if g.nextSched != 0 {
+			next = g.nextSched + o
 		}
-		return model.BideAt(ev.made[i], ev.sched[i]+o, ev.has[i], ev.prevA[i], ev.prevSched[i]+o, next, p)
+		return model.BideAt(g.made, ev.sched[i]+o, g.has, g.prevA, g.prevSched+o, next, p)
 	}
 	features := func(i int, p model.Params) []float64 {
-		o := ev.off[i]
-		return model.Features(ev.made[i], ev.official[i]+o, bide(i, p), ev.sched[i]+o)
+		o := ev.off(i)
+		return model.Features(ev.made(i), ev.official[i]+o, bide(i, p), ev.sched[i]+o)
 	}
 	bidePlus := func(i int, p model.Params) float64 {
-		o := ev.off[i]
+		o := ev.off(i)
 		b := 0.0
 		if p.W != nil {
 			b = bide(i, p)
 		}
-		return model.PlusAt(ev.made[i], ev.official[i]+o, b, ev.sched[i]+o, p)
+		return model.PlusAt(ev.made(i), ev.official[i]+o, b, ev.sched[i]+o, p)
 	}
 
+	// Each predictor's errors go through one shared buffer, one predictor at a
+	// time; stats sorts it in place.
+	buf := make([]float64, 0, n)
 	score := func(keep func(int) bool, p model.Params) Scores {
-		var off, fixed, sch, bd, bp []float64
-		for i := 0; i < n; i++ {
-			if !keep(i) {
-				continue
+		one := func(err func(int) float64) *Stats {
+			buf = buf[:0]
+			for i := 0; i < n; i++ {
+				if keep(i) {
+					buf = append(buf, err(i))
+				}
 			}
-			off = append(off, ev.official[i]-ev.A[i])
-			fixed = append(fixed, ev.official[i]+ev.off[i]-ev.A[i])
-			sch = append(sch, ev.sched[i]-ev.A[i])
-			bd = append(bd, bide(i, p)-ev.A[i])
-			bp = append(bp, bidePlus(i, p)-ev.A[i])
+			return stats(buf)
 		}
-		return Scores{stats(off), stats(fixed), stats(sch), stats(bd), stats(bp)}
+		return Scores{
+			one(func(i int) float64 { return ev.official[i] - ev.A[i] }),
+			one(func(i int) float64 { return ev.official[i] + ev.off(i) - ev.A[i] }),
+			one(func(i int) float64 { return ev.sched[i] - ev.A[i] }),
+			one(func(i int) float64 { return bide(i, p) - ev.A[i] }),
+			one(func(i int) float64 { return bidePlus(i, p) - ev.A[i] }),
+		}
 	}
 
 	sum := &Summary{
@@ -403,7 +458,7 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 	}
 	sum.DroppedBlank = blank
 	if offsetSnaps > 0 {
-		sum.FeedClockOffset = jsnum.ToFixed(float64(offsetSnaps)/float64(len(snaps)), 3)
+		sum.FeedClockOffset = jsnum.ToFixed(float64(offsetSnaps)/float64(len(tu)), 3)
 	}
 	if first := vp[0].TS; first-from > 3600 {
 		sum.PartialFrom = &first
@@ -412,29 +467,28 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 
 	for _, b := range buckets {
 		lo, hi := float64(b[0]*60), float64(b[1]*60)
-		sum.Buckets = append(sum.Buckets, Bucket{Lo: b[0], Hi: b[1], Scores: score(func(i int) bool { return ev.h[i] > lo && ev.h[i] <= hi }, params)})
+		sum.Buckets = append(sum.Buckets, Bucket{Lo: b[0], Hi: b[1], Scores: score(func(i int) bool { h := ev.h(i); return h > lo && h <= hi }, params)})
 	}
 	sum.Overall = score(func(int) bool { return true }, params)
 	sum.ByHour = []Slice{}
 	for h := 0; h < 24; h++ {
-		s := score(func(i int) bool { return ev.hour[i] == h }, params)
+		s := score(func(i int) bool { return int(ev.hour[i]) == h }, params)
 		if s.Official != nil {
 			hour := h
 			sum.ByHour = append(sum.ByHour, Slice{Hour: &hour, N: s.Official.N, Official: s.Official.MAE, Bide: s.Bide.MAE, BidePlus: s.BidePlus.MAE, Schedule: s.Schedule.MAE})
 		}
 	}
 	sum.ByRoute = []Slice{}
-	for _, route := range jsKeyOrder(ev.route) {
-		cnt := 0
-		for _, r := range ev.route {
-			if r == route {
-				cnt++
-			}
-		}
-		if cnt < 200 {
+	perRoute := make([]int, len(ev.routes))
+	for i := range ev.group {
+		perRoute[ev.g(i).route]++
+	}
+	for _, route := range jsKeyOrder(ev.routes) {
+		ri := routeIdx[route]
+		if perRoute[ri] < 200 {
 			continue
 		}
-		s := score(func(i int) bool { return ev.route[i] == route }, params)
+		s := score(func(i int) bool { return ev.g(i).route == ri }, params)
 		sum.ByRoute = append(sum.ByRoute, Slice{Route: strings.Replace(route, "-VIC", "", 1), N: s.Official.N, Official: s.Official.MAE, Bide: s.Bide.MAE, BidePlus: s.BidePlus.MAE, Schedule: s.Schedule.MAE})
 	}
 	sort.SliceStable(sum.ByRoute, func(i, j int) bool { return sum.ByRoute[i].Official > sum.ByRoute[j].Official })
@@ -466,9 +520,9 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 	}
 	bands := make([]band, len(model.LeadBands))
 	for i := 0; i < n; i += stride {
-		b := &bands[model.Band(math.Max(0, ev.official[i]+ev.off[i]-ev.made[i]))]
+		b := &bands[model.Band(math.Max(0, ev.official[i]+ev.off(i)-ev.made(i)))]
 		b.X = append(b.X, features(i, fitted))
-		b.y = append(b.y, ev.A[i]-ev.made[i])
+		b.y = append(b.y, ev.A[i]-ev.made(i))
 	}
 	// When the feed carries no delays, official and timetable are the same number
 	// and their weights can't be told apart: the timetable is left out.
@@ -506,6 +560,7 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 }
 
 // stats are the error summary bide's scoreboard shows, or nil for no errors.
+// It overwrites errs with their absolute values, sorted.
 func stats(errs []float64) *Stats {
 	n := len(errs)
 	if n == 0 {
@@ -513,7 +568,7 @@ func stats(errs []float64) *Stats {
 	}
 	var ae, se, b float64
 	w := 0
-	abs := make([]float64, n)
+	abs := errs
 	for i, e := range errs {
 		a := math.Abs(e)
 		ae += a
@@ -618,15 +673,11 @@ func jsKeyOrder(xs []string) []string {
 	return append(out, rest...)
 }
 
-// Gunzip turns stored snapshots into scorer input.
-func Gunzip(snaps []store.Snapshot) ([]Snapshot, error) {
+// FromStore turns stored snapshots into scorer input.
+func FromStore(snaps []store.Snapshot) []Snapshot {
 	out := make([]Snapshot, len(snaps))
 	for i, s := range snaps {
-		b, err := feed.Gunzip(s.Z)
-		if err != nil {
-			return nil, fmt.Errorf("snapshot %d: %w", s.TS, err)
-		}
-		out[i] = Snapshot{TS: s.TS, Body: b}
+		out[i] = Snapshot{TS: s.TS, Z: s.Z}
 	}
-	return out, nil
+	return out
 }

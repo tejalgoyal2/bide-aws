@@ -15,8 +15,11 @@ data "aws_region" "this" {}
 locals {
   name = "bide-${var.env}"
   functions = {
-    ingest = { memory = 128, timeout = 60, description = "Records BC Transit's feeds: six vehicle polls and one trip poll a minute" }
-    score  = { memory = 2048, timeout = 900, description = "Scores yesterday's predictions against observed arrivals" }
-    api    = { memory = 256, timeout = 10, description = "Read API: scores, live vehicles, health" }
+    ingest = { memory = 128, timeout = 60, gomemlimit = "", description = "Records BC Transit's feeds: six vehicle polls and one trip poll a minute" }
+    # 512 MB is the most this account's functions may use. A day's scoring holds
+    # about three million events; GOMEMLIMIT makes Go collect garbage harder
+    # before it reaches the function's limit.
+    score = { memory = 512, timeout = 900, gomemlimit = "400MiB", description = "Scores yesterday's predictions against observed arrivals" }
+    api   = { memory = 256, timeout = 10, gomemlimit = "", description = "Read API: scores, live vehicles, health" }
   }
 }

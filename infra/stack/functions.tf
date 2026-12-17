@@ -69,10 +69,13 @@ resource "aws_lambda_function" "fn" {
   timeout          = each.value.timeout
 
   environment {
-    variables = {
-      TABLE_NAME        = aws_dynamodb_table.this.name
-      METRICS_NAMESPACE = var.metrics_namespace
-    }
+    variables = merge(
+      {
+        TABLE_NAME        = aws_dynamodb_table.this.name
+        METRICS_NAMESPACE = var.metrics_namespace
+      },
+      each.value.gomemlimit == "" ? {} : { GOMEMLIMIT = each.value.gomemlimit },
+    )
   }
 
   logging_config {

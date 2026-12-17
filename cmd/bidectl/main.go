@@ -104,7 +104,7 @@ func scoreDir(d dirstore.Dir, date, paramJSON string) error {
 		if err != nil {
 			return nil, err
 		}
-		return score.Gunzip(snaps)
+		return score.FromStore(snaps), nil
 	}
 	vp, err := read(store.Vehicles)
 	if err != nil {
