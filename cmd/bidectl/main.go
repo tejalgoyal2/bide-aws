@@ -1,7 +1,8 @@
 // Command bidectl is bide-aws's local tool:
 //
 //	bidectl record -dir data                     record the live feeds to files
-//	bidectl score  -dir data -date D [-params J] score a day from files, print JSON
+//	bidectl score  -dir data -date D [-params J] [-model M]
+//	                                             score a day from files, print JSON
 //	bidectl features -dir data -date D [-params J] -out F.csv.gz
 //	                                             export scored events with features (bide-ml)
 //	bidectl serve  -dir data -addr :8787         serve files the way bide's Worker
@@ -25,6 +26,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 
+	"github.com/tejalgoyal2/bide-aws/internal/challenger"
 	"github.com/tejalgoyal2/bide-aws/internal/dirstore"
 	"github.com/tejalgoyal2/bide-aws/internal/feed"
 	"github.com/tejalgoyal2/bide-aws/internal/ingest"
@@ -45,6 +47,7 @@ func main() {
 	date := fs.String("date", "", "service day, YYYY-MM-DD")
 	params := fs.String("params", "", "model settings as JSON (default: bide's defaults)")
 	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
+	modelFlag := fs.String("model", "embedded", `score: challenger model: "embedded" (the one in the binary, as the Lambda uses), "none", or a .json.gz path`)
 	out := fs.String("out", "", "features: output file (gzipped CSV)")
 	table := fs.String("table", "", "DynamoDB table")
 	_ = fs.Parse(args)
@@ -56,7 +59,7 @@ func main() {
 	case "record":
 		err = record(ctx, dirstore.Dir(*dir))
 	case "score":
-		err = scoreDir(dirstore.Dir(*dir), *date, *params)
+		err = scoreDir(dirstore.Dir(*dir), *date, *params, *modelFlag)
 	case "features":
 		err = features(dirstore.Dir(*dir), *date, *params, *out)
 	case "serve":
@@ -131,7 +134,21 @@ func loadDay(d dirstore.Dir, date string) (vp, tu []score.Snapshot, err error) {
 	return
 }
 
-func scoreDir(d dirstore.Dir, date, paramJSON string) error {
+func loadModel(spec string) (*challenger.Model, error) {
+	switch spec {
+	case "none":
+		return nil, nil
+	case "embedded", "":
+		return challenger.Embedded()
+	}
+	b, err := os.ReadFile(spec)
+	if err != nil {
+		return nil, err
+	}
+	return challenger.Load(b)
+}
+
+func scoreDir(d dirstore.Dir, date, paramJSON, modelSpec string) error {
 	if date == "" {
 		return fmt.Errorf("-date is required")
 	}
@@ -139,23 +156,19 @@ func scoreDir(d dirstore.Dir, date, paramJSON string) error {
 	if err != nil {
 		return err
 	}
-	from, to := svcday.Window(date)
-	read := func(f store.Feed) ([]score.Snapshot, error) {
-		snaps, err := d.Snapshots(f, from, to)
-		if err != nil {
-			return nil, err
-		}
-		return score.FromStore(snaps), nil
-	}
-	vp, err := read(store.Vehicles)
+	ch, err := loadModel(modelSpec)
 	if err != nil {
 		return err
 	}
-	tu, err := read(store.Trips)
+	vp, tu, err := loadDay(d, date)
 	if err != nil {
 		return err
 	}
-	sum, err := score.Day(date, vp, tu, p, time.Now())
+	var opts []score.Option
+	if ch != nil {
+		opts = append(opts, score.WithChallenger(ch))
+	}
+	sum, err := score.Day(date, vp, tu, p, time.Now(), opts...)
 	if err != nil {
 		return err
 	}

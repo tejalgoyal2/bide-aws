@@ -31,7 +31,7 @@ func gunzipFile(t *testing.T, path string) []byte {
 // predictions Python's LightGBM made with the same model (ml/train.py writes
 // both fixtures).
 func TestMatchesLightGBM(t *testing.T) {
-	m, err := Load(gunzipFile(t, "testdata/model.json.gz"))
+	m, err := Load(gunzipFile(t, "../challenger/model.json.gz"))
 	if err != nil {
 		t.Fatal(err)
 	}

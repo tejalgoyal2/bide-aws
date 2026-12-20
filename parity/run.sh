@@ -15,5 +15,5 @@ sleep 1
 BIDE_URL=http://127.0.0.1:$PORT BIDE_KEY=parity-local \
   node "$ROOT/parity/reference/pipeline/score.mjs" --date "$DATE" --dry --params "$PARAMS" > "$OUT/js.log"
 mv "$ROOT/parity/reference/pipeline/out/$DATE.json" "$OUT/js.json"
-"$ROOT/bin/bidectl" score -dir "$DIR" -date "$DATE" -params "$PARAMS" > "$OUT/go.json"
+"$ROOT/bin/bidectl" score -dir "$DIR" -date "$DATE" -params "$PARAMS" -model none > "$OUT/go.json"
 node "$ROOT/parity/compare.mjs" "$OUT/js.json" "$OUT/go.json"

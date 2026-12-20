@@ -57,8 +57,12 @@ def main():
     m = lgb.train(params, lgb.Dataset(X, y, feature_name=FEATURES, categorical_feature=cat), num_boost_round=best)
     m.save_model(f"{OUT}/model.txt")
     import gzip
-    with gzip.open("../internal/gbt/testdata/model.json.gz", "wt") as f:  # fixture for the Go evaluator test
-        json.dump(m.dump_model(), f)
+    # The Lambda embeds this file; bide_ml carries what Go needs to run it.
+    dump = m.dump_model()
+    dump["bide_ml"] = {"routes": sorted(routes, key=routes.get), "trained": ["2026-12-17", "2026-12-18"]}
+    with open("../internal/challenger/model.json.gz", "wb") as raw:
+        with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, compresslevel=9) as f:
+            f.write(json.dumps(dump).encode())
     pred = m.predict(X19)
 
     A = d19["A"].to_numpy()

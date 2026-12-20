@@ -100,6 +100,8 @@ type Summary struct {
 	ByHour  []Slice  `json:"byHour"`
 	ByRoute []Slice  `json:"byRoute"`
 	Method  string   `json:"method"`
+	// Challenger is bide-ml's shadow predictor, present only when a model was supplied.
+	Challenger *ChallengerSummary `json:"challenger,omitempty"`
 }
 
 // Counts are how many snapshots of each feed the day had.
@@ -183,12 +185,16 @@ func (ev *events) h(i int) float64 { return ev.A[i] - ev.made(i) }
 
 // Day scores one service day. vp and tu must be in feed-timestamp order.
 // It returns nil when nothing was recorded for the day.
-func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*Summary, error) {
+func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time, opts ...Option) (*Summary, error) {
+	var o options
+	for _, f := range opts {
+		f(&o)
+	}
 	from, to := svcday.Window(date)
 	if len(vp) == 0 || len(tu) == 0 {
 		return nil, nil
 	}
-	b, err := build(date, vp, tu, false)
+	b, err := build(date, vp, tu, o.ch != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -249,6 +255,11 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*S
 		sum.Buckets = append(sum.Buckets, Bucket{Lo: b[0], Hi: b[1], Scores: score(func(i int) bool { h := ev.h(i); return h > lo && h <= hi }, params)})
 	}
 	sum.Overall = score(func(int) bool { return true }, params)
+	if o.ch != nil {
+		if sum.Challenger, err = scoreChallenger(b, date, o.ch, params, buf); err != nil {
+			return nil, err
+		}
+	}
 	sum.ByHour = []Slice{}
 	for h := 0; h < 24; h++ {
 		s := score(func(i int) bool { return int(ev.hour[i]) == h }, params)

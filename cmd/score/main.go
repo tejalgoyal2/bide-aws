@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-lambda-go/lambda"
 
 	"github.com/tejalgoyal2/bide-aws/internal/awsenv"
+	"github.com/tejalgoyal2/bide-aws/internal/challenger"
 	"github.com/tejalgoyal2/bide-aws/internal/metrics"
 	"github.com/tejalgoyal2/bide-aws/internal/model"
 	"github.com/tejalgoyal2/bide-aws/internal/score"
@@ -32,6 +33,11 @@ type response struct {
 
 func main() {
 	st, err := awsenv.Store(context.Background())
+	if err != nil {
+		log.Fatal(err)
+	}
+	// The shadow model is parsed once per container, not per invocation.
+	ch, err := challenger.Embedded()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -65,7 +71,7 @@ func main() {
 		if err != nil {
 			return response{}, err
 		}
-		sum, err := score.Day(date, vp, tu, params, start)
+		sum, err := score.Day(date, vp, tu, params, start, score.WithChallenger(ch))
 		if err != nil {
 			return response{}, err
 		}
@@ -84,6 +90,9 @@ func main() {
 			ms = append(ms,
 				metrics.Metric{Name: "OfficialMAE", Unit: "Seconds", Value: sum.Overall.Official.MAE},
 				metrics.Metric{Name: "BidePlusMAE", Unit: "Seconds", Value: sum.Overall.BidePlus.MAE})
+		}
+		if sum.Challenger != nil && sum.Challenger.Overall != nil {
+			ms = append(ms, metrics.Metric{Name: "ChallengerMAE", Unit: "Seconds", Value: sum.Challenger.Overall.MAE})
 		}
 		m.Emit(map[string]any{"date": date, "vehicleSnapshots": len(vp), "tripSnapshots": len(tu)}, ms...)
 		return response{Date: date, Events: sum.Events, Seconds: secs}, nil

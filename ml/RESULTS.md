@@ -79,7 +79,9 @@ Most of the gain over bide+ (72.21) comes from learning per-route and per-lead c
 
 - One test day, a Saturday, three days of data in total. The 7% over bide+ is a measurement on that day, not a claim about all days. More days are the next thing to get.
 - Local numbers differ a little from bide's public scoreboard (which may use other snapshots); only the local numbers are used here.
-- Go inference proof: `internal/gbt` evaluates the dumped model in pure Go. `go test ./internal/gbt` checks 1,000 test-day rows against Python's LightGBM; worst difference 0 (tolerance 1e-9). Computing the features inside Lambda in Go is not built yet.
+- Go inference proof: `internal/gbt` evaluates the dumped model in pure Go. `go test ./internal/gbt` checks 1,000 test-day rows against Python's LightGBM; worst difference 0 (tolerance 1e-9). 
+- Go scoring (phase 2): `score.Day` scores the challenger on the same events, with the features from the same code as `bidectl features`. On 2026-12-19 with 12-18's fitted settings it gives challenger MAE 67.1457 against Python's 67.1459 (both 67.1 as Stats rounds it; the 0.0002 s is the tie order of arrivals that were first seen in the same snapshot, which the export now fixes). `BIDE_RECORDED=1 go test ./internal/score` pins it on the recorded day. The model is `internal/challenger/model.json.gz`, written by `train.py`.
+- Cost of running it in the scorer (`GOMAXPROCS=1 GOMEMLIMIT=400MiB`, this Mac): 2026-12-17, 13 s and 377 MB peak without it, 34 s and 457 MB with it; 2026-12-19, 11 s and 355 MB without, 31 s and 443 MB with. Live heap peaks at 148 MB without it, 184 MB (12-17) and 171 MB (12-19) with it.
 
 ## Reproduce
 
