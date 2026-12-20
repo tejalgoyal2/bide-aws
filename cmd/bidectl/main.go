@@ -2,6 +2,8 @@
 //
 //	bidectl record -dir data                     record the live feeds to files
 //	bidectl score  -dir data -date D [-params J] score a day from files, print JSON
+//	bidectl features -dir data -date D [-params J] -out F.csv.gz
+//	                                             export scored events with features (bide-ml)
 //	bidectl serve  -dir data -addr :8787         serve files the way bide's Worker
 //	                                             exports them, for the JS scorer
 //	bidectl export -table T -date D -dir data    copy a day from DynamoDB to files
@@ -35,7 +37,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: bidectl record|score|serve|export [flags]")
+		log.Fatal("usage: bidectl record|score|features|serve|export [flags]")
 	}
 	cmd, args := os.Args[1], os.Args[2:]
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
@@ -43,6 +45,7 @@ func main() {
 	date := fs.String("date", "", "service day, YYYY-MM-DD")
 	params := fs.String("params", "", "model settings as JSON (default: bide's defaults)")
 	addr := fs.String("addr", "127.0.0.1:8787", "listen address")
+	out := fs.String("out", "", "features: output file (gzipped CSV)")
 	table := fs.String("table", "", "DynamoDB table")
 	_ = fs.Parse(args)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -54,6 +57,8 @@ func main() {
 		err = record(ctx, dirstore.Dir(*dir))
 	case "score":
 		err = scoreDir(dirstore.Dir(*dir), *date, *params)
+	case "features":
+		err = features(dirstore.Dir(*dir), *date, *params, *out)
 	case "serve":
 		err = serve(dirstore.Dir(*dir), *addr)
 	case "export":
@@ -88,6 +93,42 @@ func loadParams(s string) (model.Params, error) {
 	}
 	p.From = "command line"
 	return p, nil
+}
+
+func features(d dirstore.Dir, date, paramJSON, out string) error {
+	if date == "" || out == "" {
+		return fmt.Errorf("-date and -out are required")
+	}
+	p, err := loadParams(paramJSON)
+	if err != nil {
+		return err
+	}
+	vp, tu, err := loadDay(d, date)
+	if err != nil {
+		return err
+	}
+	n, err := score.Features(date, vp, tu, p, out)
+	if err != nil {
+		return err
+	}
+	log.Printf("%s: %d rows -> %s", date, n, out)
+	return nil
+}
+
+func loadDay(d dirstore.Dir, date string) (vp, tu []score.Snapshot, err error) {
+	from, to := svcday.Window(date)
+	read := func(f store.Feed) ([]score.Snapshot, error) {
+		snaps, err := d.Snapshots(f, from, to)
+		if err != nil {
+			return nil, err
+		}
+		return score.FromStore(snaps), nil
+	}
+	if vp, err = read(store.Vehicles); err != nil {
+		return
+	}
+	tu, err = read(store.Trips)
+	return
 }
 
 func scoreDir(d dirstore.Dir, date, paramJSON string) error {

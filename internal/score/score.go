@@ -141,6 +141,10 @@ type events struct {
 	hour               []int8
 	groups             []group
 	routes             []string // in order of first appearance
+	// Kept only for the features export: each row's trip (index into trips) and stop sequence.
+	trip, seq []int32
+	pos, tot  []int16 // stop's place in the snapshot's stop list, and its length
+	trips     []string
 }
 
 type group struct {
@@ -153,6 +157,27 @@ func (ev *events) g(i int) *group     { return &ev.groups[ev.group[i]] }
 func (ev *events) made(i int) float64 { return ev.groups[ev.group[i]].made }
 func (ev *events) off(i int) float64  { return ev.groups[ev.group[i]].off }
 
+// bide is bide's prediction for event i under p.
+func (ev *events) bide(i int, p model.Params) float64 {
+	g := ev.g(i)
+	o := g.off
+	next := 0.0
+	if g.nextSched != 0 {
+		next = g.nextSched + o
+	}
+	return model.BideAt(g.made, ev.sched[i]+o, g.has, g.prevA, g.prevSched+o, next, p)
+}
+
+// bidePlus is bide+'s prediction for event i under p.
+func (ev *events) bidePlus(i int, p model.Params) float64 {
+	o := ev.off(i)
+	b := 0.0
+	if p.W != nil {
+		b = ev.bide(i, p)
+	}
+	return model.PlusAt(ev.made(i), ev.official[i]+o, b, ev.sched[i]+o, p)
+}
+
 // h is how far ahead of the arrival the prediction was made, in seconds.
 func (ev *events) h(i int) float64 { return ev.A[i] - ev.made(i) }
 
@@ -160,270 +185,24 @@ func (ev *events) h(i int) float64 { return ev.A[i] - ev.made(i) }
 // It returns nil when nothing was recorded for the day.
 func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time) (*Summary, error) {
 	from, to := svcday.Window(date)
-	service := strings.ReplaceAll(date, "-", "")
 	if len(vp) == 0 || len(tu) == 0 {
 		return nil, nil
 	}
+	b, err := build(date, vp, tu, false)
+	if err != nil {
+		return nil, err
+	}
+	ev, arrivals, nArr, blank, offsetSnaps := b.ev, b.arrivals, b.nArr, b.blank, b.offsetSnaps
+	routeIdx := b.routeIdx
 
-	// --- 2. observed arrivals ---------------------------------------------------
-	// Each vehicle report, deduplicated, with the first snapshot that carried it:
-	// that is when the information became known.
-	obs := map[string][]report{}
-	var obsOrder []string
-	for _, row := range vp {
-		body, err := feed.Gunzip(row.Z)
-		if err != nil {
-			return nil, fmt.Errorf("vehicle snapshot %d: %w", row.TS, err)
-		}
-		_, vs, err := feed.DecodeVehicles(body)
-		if err != nil {
-			return nil, fmt.Errorf("vehicle snapshot %d: %w", row.TS, err)
-		}
-		for _, v := range vs {
-			if v.TripID == "" || v.Seq < 0 || v.TS == 0 {
-				continue
-			}
-			if v.StartDate != "" && v.StartDate != service {
-				continue // another day's run of the same trip id
-			}
-			list, ok := obs[v.TripID]
-			if !ok {
-				obsOrder = append(obsOrder, v.TripID)
-			}
-			if n := len(list); n > 0 && list[n-1].t == v.TS {
-				continue
-			}
-			obs[v.TripID] = append(list, report{t: v.TS, seq: v.Seq, status: v.Status, known: row.TS})
-		}
-	}
-
-	// Trip updates, expanded: per snapshot, per trip, [seq, time, delay] triples.
-	// A day of them expanded doesn't fit in memory, so each snapshot is expanded
-	// twice: here for the timetable, and again below for its events.
-	type snapshot struct {
-		ts    int64
-		trips []snapTrip
-	}
-	expand := func(row Snapshot) (snapshot, error) {
-		body, err := feed.Gunzip(row.Z)
-		if err != nil {
-			return snapshot{}, fmt.Errorf("trip snapshot %d: %w", row.TS, err)
-		}
-		trips, err := feed.ParseCompact(body)
-		if err != nil {
-			return snapshot{}, fmt.Errorf("trip snapshot %d: %w", row.TS, err)
-		}
-		s := snapshot{ts: row.TS}
-		for _, t := range trips {
-			// Late at night the feed already carries tomorrow's run of the same
-			// trip id; only this service day's runs count.
-			if t.StartDate != "" && t.StartDate != service {
-				continue
-			}
-			stops := make([]int64, 0, len(t.Deltas))
-			var sq, tm, dl int64
-			for i := 0; i+2 < len(t.Deltas); i += 3 {
-				sq += t.Deltas[i]
-				tm += t.Deltas[i+1]
-				dl += t.Deltas[i+2]
-				stops = append(stops, sq, tm, dl)
-			}
-			s.trips = append(s.trips, snapTrip{tripID: t.TripID, routeID: t.RouteID, stops: stops})
-		}
-		return s, nil
-	}
-	sched := map[string]map[int64]int64{} // trip -> seq -> scheduled time
-	tripRoute := map[string]string{}
-	for _, row := range tu {
-		s, err := expand(row)
-		if err != nil {
-			return nil, err
-		}
-		for _, st := range s.trips {
-			tripRoute[st.tripID] = st.routeID
-			sm := sched[st.tripID]
-			if sm == nil {
-				sm = map[int64]int64{}
-				sched[st.tripID] = sm
-			}
-			for i := 0; i+2 < len(st.stops); i += 3 {
-				sm[st.stops[i]] = st.stops[i+1] - st.stops[i+2]
-			}
-		}
-	}
-
-	arrivals := map[string]map[int64]arrival{}
-	for _, tripID := range obsOrder {
-		list := obs[tripID]
-		sort.SliceStable(list, func(i, j int) bool { return list[i].t < list[j].t })
-		seqs := make([]int64, 0, len(sched[tripID]))
-		for s := range sched[tripID] {
-			seqs = append(seqs, s)
-		}
-		if len(seqs) < 2 {
-			continue
-		}
-		sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
-		m := map[int64]arrival{}
-		for _, k := range seqs[1:] {
-			i := -1
-			for j, o := range list {
-				if o.seq > k || (o.seq == k && o.status == 1) {
-					i = j
-					break
-				}
-			}
-			if i <= 0 {
-				continue
-			}
-			t1, t2 := list[i-1].t, list[i].t
-			if t2-t1 > 90 {
-				continue
-			}
-			m[k] = arrival{a: float64(t1+t2) / 2, unc: float64(t2-t1) / 2, known: list[i].known}
-		}
-		if len(m) > 0 {
-			arrivals[tripID] = m
-		}
-	}
-	nArr := 0
-	for _, m := range arrivals {
-		nArr += len(m)
-	}
-
-	// --- 3. events ----------------------------------------------------------------
-	// The feed's clock. On 2026-11-01, when clocks fell back, BC Transit's feed
-	// shifted every timetable and prediction an hour into the future. Buses that
-	// were just seen at a stop reveal it: their apparent delay is about -1 h.
-	// Per snapshot, the median apparent delay of recently seen buses, rounded to
-	// whole hours, is the offset. Only past reports are used.
-	clockOffset := func(s snapshot) float64 {
-		var d []float64
-		for _, st := range s.trips {
-			arr, sm := arrivals[st.tripID], sched[st.tripID]
-			if arr == nil {
-				continue
-			}
-			pj, pA := int64(-1), 0.0
-			for seq, a := range arr {
-				if _, ok := sm[seq]; a.known <= s.ts && seq > pj && ok {
-					pj, pA = seq, a.a
-				}
-			}
-			if pj >= 0 && float64(s.ts)-pA < 600 {
-				d = append(d, pA-float64(sm[pj]))
-			}
-		}
-		if len(d) < 10 {
-			return 0
-		}
-		sort.Float64s(d)
-		h := jsnum.Round(d[len(d)>>1] / 3600)
-		if math.Abs(h) == 1 {
-			return h * 3600
-		}
-		return 0
-	}
-
-	blank, offsetSnaps := 0, 0
-	var ev events
-	routeIdx := map[string]int32{}
-	for _, row := range tu {
-		s, err := expand(row)
-		if err != nil {
-			return nil, err
-		}
-		off := clockOffset(s)
-		if off != 0 {
-			offsetSnaps++
-		}
-		for _, st := range s.trips {
-			arr := arrivals[st.tripID]
-			if arr == nil {
-				continue
-			}
-			sm := sched[st.tripID]
-			// What bide knew at this moment: the latest stop this trip was seen to reach.
-			pj, pA, pS := int64(-1), 0.0, 0.0
-			for seq, a := range arr {
-				if _, ok := sm[seq]; a.known <= s.ts && seq > pj && ok {
-					pj, pA, pS = seq, a.a, float64(sm[seq])
-				}
-			}
-			// The next stop's timetable time: if the bus hasn't got there by now,
-			// it is at least (now - that time) late.
-			nS, nSeq := 0.0, int64(math.MaxInt64)
-			for seq, t := range sm {
-				if seq > pj && seq < nSeq {
-					nSeq, nS = seq, float64(t)
-				}
-			}
-			gi := int32(-1)
-			for i := 0; i+2 < len(st.stops); i += 3 {
-				seq := st.stops[i]
-				a, ok := arr[seq]
-				if !ok || a.unc > 45 {
-					continue
-				}
-				h := a.a - float64(s.ts)
-				if h <= 0 || h > 1800 {
-					continue
-				}
-				if pj >= seq {
-					continue // the bus was already known to be past this stop
-				}
-				// A prediction with no usable time drops the event for every
-				// predictor, and is counted.
-				pt := st.stops[i+1]
-				if pt == 0 || math.Abs(float64(pt)-a.a) > 3*3600 {
-					blank++
-					continue
-				}
-				if gi < 0 {
-					r := tripRoute[st.tripID]
-					if r == "" {
-						r = "?"
-					}
-					ri, ok := routeIdx[r]
-					if !ok {
-						ri = int32(len(ev.routes))
-						routeIdx[r] = ri
-						ev.routes = append(ev.routes, r)
-					}
-					gi = int32(len(ev.groups))
-					ev.groups = append(ev.groups, group{made: float64(s.ts), off: off, prevA: pA, prevSched: pS, nextSched: nS, has: pj >= 0, route: ri})
-				}
-				ev.A = append(ev.A, a.a)
-				ev.official = append(ev.official, float64(pt))
-				ev.sched = append(ev.sched, float64(pt-st.stops[i+2]))
-				ev.group = append(ev.group, gi)
-				ev.hour = append(ev.hour, int8(svcday.LocalHour(a.a)))
-			}
-		}
-	}
 	n := len(ev.A)
 
-	bide := func(i int, p model.Params) float64 {
-		g := ev.g(i)
-		o := g.off
-		next := 0.0
-		if g.nextSched != 0 {
-			next = g.nextSched + o
-		}
-		return model.BideAt(g.made, ev.sched[i]+o, g.has, g.prevA, g.prevSched+o, next, p)
-	}
+	bide := ev.bide
 	features := func(i int, p model.Params) []float64 {
 		o := ev.off(i)
 		return model.Features(ev.made(i), ev.official[i]+o, bide(i, p), ev.sched[i]+o)
 	}
-	bidePlus := func(i int, p model.Params) float64 {
-		o := ev.off(i)
-		b := 0.0
-		if p.W != nil {
-			b = bide(i, p)
-		}
-		return model.PlusAt(ev.made(i), ev.official[i]+o, b, ev.sched[i]+o, p)
-	}
+	bidePlus := ev.bidePlus
 
 	// Each predictor's errors go through one shared buffer, one predictor at a
 	// time; stats sorts it in place.
@@ -680,4 +459,275 @@ func FromStore(snaps []store.Snapshot) []Snapshot {
 		out[i] = Snapshot{TS: s.TS, Z: s.Z}
 	}
 	return out
+}
+
+// built is everything Day works out from the day's snapshots before scoring:
+// the observed arrivals and the events. The features export reads it too.
+type built struct {
+	ev          events
+	obs         map[string][]report
+	tripRoute   map[string]string
+	sched       map[string]map[int64]int64
+	arrivals    map[string]map[int64]arrival
+	nArr        int
+	blank       int
+	offsetSnaps int
+	routeIdx    map[string]int32
+}
+
+// build is steps 2 and 3 of Day. keep also records, per event, its trip and
+// stop sequence (the features export needs them; the scorer does not).
+func build(date string, vp, tu []Snapshot, keep bool) (*built, error) {
+	service := strings.ReplaceAll(date, "-", "")
+
+	// --- 2. observed arrivals ---------------------------------------------------
+	// Each vehicle report, deduplicated, with the first snapshot that carried it:
+	// that is when the information became known.
+	obs := map[string][]report{}
+	var obsOrder []string
+	for _, row := range vp {
+		body, err := feed.Gunzip(row.Z)
+		if err != nil {
+			return nil, fmt.Errorf("vehicle snapshot %d: %w", row.TS, err)
+		}
+		_, vs, err := feed.DecodeVehicles(body)
+		if err != nil {
+			return nil, fmt.Errorf("vehicle snapshot %d: %w", row.TS, err)
+		}
+		for _, v := range vs {
+			if v.TripID == "" || v.Seq < 0 || v.TS == 0 {
+				continue
+			}
+			if v.StartDate != "" && v.StartDate != service {
+				continue // another day's run of the same trip id
+			}
+			list, ok := obs[v.TripID]
+			if !ok {
+				obsOrder = append(obsOrder, v.TripID)
+			}
+			if n := len(list); n > 0 && list[n-1].t == v.TS {
+				continue
+			}
+			obs[v.TripID] = append(list, report{t: v.TS, seq: v.Seq, status: v.Status, known: row.TS})
+		}
+	}
+
+	// Trip updates, expanded: per snapshot, per trip, [seq, time, delay] triples.
+	// A day of them expanded doesn't fit in memory, so each snapshot is expanded
+	// twice: here for the timetable, and again below for its events.
+	type snapshot struct {
+		ts    int64
+		trips []snapTrip
+	}
+	expand := func(row Snapshot) (snapshot, error) {
+		body, err := feed.Gunzip(row.Z)
+		if err != nil {
+			return snapshot{}, fmt.Errorf("trip snapshot %d: %w", row.TS, err)
+		}
+		trips, err := feed.ParseCompact(body)
+		if err != nil {
+			return snapshot{}, fmt.Errorf("trip snapshot %d: %w", row.TS, err)
+		}
+		s := snapshot{ts: row.TS}
+		for _, t := range trips {
+			// Late at night the feed already carries tomorrow's run of the same
+			// trip id; only this service day's runs count.
+			if t.StartDate != "" && t.StartDate != service {
+				continue
+			}
+			stops := make([]int64, 0, len(t.Deltas))
+			var sq, tm, dl int64
+			for i := 0; i+2 < len(t.Deltas); i += 3 {
+				sq += t.Deltas[i]
+				tm += t.Deltas[i+1]
+				dl += t.Deltas[i+2]
+				stops = append(stops, sq, tm, dl)
+			}
+			s.trips = append(s.trips, snapTrip{tripID: t.TripID, routeID: t.RouteID, stops: stops})
+		}
+		return s, nil
+	}
+	sched := map[string]map[int64]int64{} // trip -> seq -> scheduled time
+	tripRoute := map[string]string{}
+	for _, row := range tu {
+		s, err := expand(row)
+		if err != nil {
+			return nil, err
+		}
+		for _, st := range s.trips {
+			tripRoute[st.tripID] = st.routeID
+			sm := sched[st.tripID]
+			if sm == nil {
+				sm = map[int64]int64{}
+				sched[st.tripID] = sm
+			}
+			for i := 0; i+2 < len(st.stops); i += 3 {
+				sm[st.stops[i]] = st.stops[i+1] - st.stops[i+2]
+			}
+		}
+	}
+
+	arrivals := map[string]map[int64]arrival{}
+	for _, tripID := range obsOrder {
+		list := obs[tripID]
+		sort.SliceStable(list, func(i, j int) bool { return list[i].t < list[j].t })
+		seqs := make([]int64, 0, len(sched[tripID]))
+		for s := range sched[tripID] {
+			seqs = append(seqs, s)
+		}
+		if len(seqs) < 2 {
+			continue
+		}
+		sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+		m := map[int64]arrival{}
+		for _, k := range seqs[1:] {
+			i := -1
+			for j, o := range list {
+				if o.seq > k || (o.seq == k && o.status == 1) {
+					i = j
+					break
+				}
+			}
+			if i <= 0 {
+				continue
+			}
+			t1, t2 := list[i-1].t, list[i].t
+			if t2-t1 > 90 {
+				continue
+			}
+			m[k] = arrival{a: float64(t1+t2) / 2, unc: float64(t2-t1) / 2, known: list[i].known}
+		}
+		if len(m) > 0 {
+			arrivals[tripID] = m
+		}
+	}
+	nArr := 0
+	for _, m := range arrivals {
+		nArr += len(m)
+	}
+
+	// --- 3. events ----------------------------------------------------------------
+	// The feed's clock. On 2026-11-01, when clocks fell back, BC Transit's feed
+	// shifted every timetable and prediction an hour into the future. Buses that
+	// were just seen at a stop reveal it: their apparent delay is about -1 h.
+	// Per snapshot, the median apparent delay of recently seen buses, rounded to
+	// whole hours, is the offset. Only past reports are used.
+	clockOffset := func(s snapshot) float64 {
+		var d []float64
+		for _, st := range s.trips {
+			arr, sm := arrivals[st.tripID], sched[st.tripID]
+			if arr == nil {
+				continue
+			}
+			pj, pA := int64(-1), 0.0
+			for seq, a := range arr {
+				if _, ok := sm[seq]; a.known <= s.ts && seq > pj && ok {
+					pj, pA = seq, a.a
+				}
+			}
+			if pj >= 0 && float64(s.ts)-pA < 600 {
+				d = append(d, pA-float64(sm[pj]))
+			}
+		}
+		if len(d) < 10 {
+			return 0
+		}
+		sort.Float64s(d)
+		h := jsnum.Round(d[len(d)>>1] / 3600)
+		if math.Abs(h) == 1 {
+			return h * 3600
+		}
+		return 0
+	}
+
+	blank, offsetSnaps := 0, 0
+	var ev events
+	routeIdx := map[string]int32{}
+	tripIdx := map[string]int32{}
+	for _, row := range tu {
+		s, err := expand(row)
+		if err != nil {
+			return nil, err
+		}
+		off := clockOffset(s)
+		if off != 0 {
+			offsetSnaps++
+		}
+		for _, st := range s.trips {
+			arr := arrivals[st.tripID]
+			if arr == nil {
+				continue
+			}
+			sm := sched[st.tripID]
+			// What bide knew at this moment: the latest stop this trip was seen to reach.
+			pj, pA, pS := int64(-1), 0.0, 0.0
+			for seq, a := range arr {
+				if _, ok := sm[seq]; a.known <= s.ts && seq > pj && ok {
+					pj, pA, pS = seq, a.a, float64(sm[seq])
+				}
+			}
+			// The next stop's timetable time: if the bus hasn't got there by now,
+			// it is at least (now - that time) late.
+			nS, nSeq := 0.0, int64(math.MaxInt64)
+			for seq, t := range sm {
+				if seq > pj && seq < nSeq {
+					nSeq, nS = seq, float64(t)
+				}
+			}
+			gi := int32(-1)
+			for i := 0; i+2 < len(st.stops); i += 3 {
+				seq := st.stops[i]
+				a, ok := arr[seq]
+				if !ok || a.unc > 45 {
+					continue
+				}
+				h := a.a - float64(s.ts)
+				if h <= 0 || h > 1800 {
+					continue
+				}
+				if pj >= seq {
+					continue // the bus was already known to be past this stop
+				}
+				// A prediction with no usable time drops the event for every
+				// predictor, and is counted.
+				pt := st.stops[i+1]
+				if pt == 0 || math.Abs(float64(pt)-a.a) > 3*3600 {
+					blank++
+					continue
+				}
+				if gi < 0 {
+					r := tripRoute[st.tripID]
+					if r == "" {
+						r = "?"
+					}
+					ri, ok := routeIdx[r]
+					if !ok {
+						ri = int32(len(ev.routes))
+						routeIdx[r] = ri
+						ev.routes = append(ev.routes, r)
+					}
+					gi = int32(len(ev.groups))
+					ev.groups = append(ev.groups, group{made: float64(s.ts), off: off, prevA: pA, prevSched: pS, nextSched: nS, has: pj >= 0, route: ri})
+				}
+				ev.A = append(ev.A, a.a)
+				ev.official = append(ev.official, float64(pt))
+				ev.sched = append(ev.sched, float64(pt-st.stops[i+2]))
+				ev.group = append(ev.group, gi)
+				ev.hour = append(ev.hour, int8(svcday.LocalHour(a.a)))
+				if keep {
+					ti, ok := tripIdx[st.tripID]
+					if !ok {
+						ti = int32(len(ev.trips))
+						tripIdx[st.tripID] = ti
+						ev.trips = append(ev.trips, st.tripID)
+					}
+					ev.trip = append(ev.trip, ti)
+					ev.seq = append(ev.seq, int32(seq))
+					ev.pos = append(ev.pos, int16(i/3))
+					ev.tot = append(ev.tot, int16(len(st.stops)/3))
+				}
+			}
+		}
+	}
+	return &built{ev: ev, obs: obs, tripRoute: tripRoute, sched: sched, arrivals: arrivals, nArr: nArr, blank: blank, offsetSnaps: offsetSnaps, routeIdx: routeIdx}, nil
 }
