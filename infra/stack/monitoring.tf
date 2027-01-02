@@ -1,5 +1,5 @@
 # Alerts go to one SNS topic per environment, by email. The always-free tier
-# covers 10 alarms and 10 custom metrics; prod uses 7 and 8.
+# covers 10 alarms and 10 custom metrics; prod uses 8 and 9.
 
 resource "aws_sns_topic" "alerts" {
   name = "${local.name}-alerts"
@@ -21,6 +21,14 @@ locals {
       description = "Newest vehicle snapshot is over 5 minutes old"
       namespace   = local.ns, metric = "FeedAgeSeconds", stat = "Maximum", dims = {}
       period      = 300, periods = 2, threshold = 300, op = "GreaterThanThreshold", missing = "breaching"
+    }
+    # The feed answers, fresh and valid, with no buses in it: from the evening
+    # of 2026-12-31 it did that for over a day and nothing else here noticed.
+    # Overnight is normally empty for up to 3 clock hours in a row.
+    no-buses = {
+      description = "BC Transit's vehicle feed has had no buses in it for 5 hours"
+      namespace   = local.ns, metric = "Vehicles", stat = "Maximum", dims = {}
+      period      = 3600, periods = 5, threshold = 1, op = "LessThanThreshold", missing = "notBreaching"
     }
     poll-errors = {
       description = "Feed polls failing (bad responses or write errors)"

@@ -17,7 +17,7 @@ EventBridge Scheduler ──4 am──► Lambda: score (Go) ◄──Query─�
 Lambda function URL ──► Lambda: api (Go) ◄──Query─────────────────┘
         GET /api/scores · /api/live · /api/health
 
-CloudWatch (EMF metrics, 7 alarms, dashboard) ──► SNS ──► email
+CloudWatch (EMF metrics, 8 alarms, dashboard) ──► SNS ──► email
 Terraform (S3 state) · GitHub Actions: test → build → staging → approval → prod (OIDC)
 ```
 
@@ -79,7 +79,7 @@ Everything is sized to the AWS always-free tier, and two budgets watch it (see `
 | Lambda compute | ingest ≈ 0.125 GB × ~52 s × 43,200 runs ≈ 281k GB-s/month, plus scoring ≈ 0.5 GB × ~10 min × 30 ≈ 9k | 400k GB-s |
 | Lambda requests | ≈ 44k/month | 1M |
 | DynamoDB | 22 read and 22 write units provisioned (prod 20, staging 2); about 2 GB stored | 25 RCU, 25 WCU, 25 GB |
-| CloudWatch | 8 custom metrics, 7 alarms, 1 dashboard | 10, 10, 3 |
+| CloudWatch | 9 custom metrics, 8 alarms, 1 dashboard | 10, 10, 3 |
 | EventBridge Scheduler | ≈ 44k invocations/month | 14M |
 
 The scorer runs in 512 MB, the most this account's functions may use. A day holds about three million scored predictions, so it stores what one trip's predictions in one snapshot share once, re-reads each trip-update snapshot instead of keeping it expanded, and keeps snapshots gzipped until it reads them. On the same data that cut peak memory from 608 MB to 113 MB with byte-identical output.

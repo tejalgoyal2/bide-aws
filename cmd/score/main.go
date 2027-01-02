@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -72,6 +73,13 @@ func main() {
 			return response{}, err
 		}
 		sum, err := score.Day(date, vp, tu, params, start, score.WithChallenger(ch))
+		if errors.Is(err, score.ErrNoArrivals) {
+			// BC Transit's fault, not the scorer's: the no-buses alarm covers it.
+			// Zero events still counts as a run, and nothing is stored.
+			m.Emit(map[string]any{"date": date, "vehicleSnapshots": len(vp), "tripSnapshots": len(tu), "skipped": err.Error()},
+				metrics.Metric{Name: "EventsScored", Unit: "Count", Value: 0})
+			return response{Date: date, Seconds: time.Since(start).Seconds()}, nil
+		}
 		if err != nil {
 			return response{}, err
 		}

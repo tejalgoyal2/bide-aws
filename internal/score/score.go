@@ -20,6 +20,7 @@
 package score
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -183,8 +184,16 @@ func (ev *events) bidePlus(i int, p model.Params) float64 {
 // h is how far ahead of the arrival the prediction was made, in seconds.
 func (ev *events) h(i int) float64 { return ev.A[i] - ev.made(i) }
 
+// ErrNoArrivals means the day was recorded but no prediction could be checked:
+// the vehicle feed kept answering with no buses in it, as BC Transit's did from
+// the evening of 2026-12-31. Such a day gets no scoreboard. Settings "fitted" on
+// zero events are just the first corner of the search grid, and storing them
+// would feed them into the next three days' predictions.
+var ErrNoArrivals = errors.New("no arrivals observed, so nothing to score")
+
 // Day scores one service day. vp and tu must be in feed-timestamp order.
-// It returns nil when nothing was recorded for the day.
+// It returns nil when nothing was recorded for the day, and ErrNoArrivals when
+// no bus was seen to arrive anywhere.
 func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time, opts ...Option) (*Summary, error) {
 	var o options
 	for _, f := range opts {
@@ -202,6 +211,9 @@ func Day(date string, vp, tu []Snapshot, params model.Params, now time.Time, opt
 	routeIdx := b.routeIdx
 
 	n := len(ev.A)
+	if n == 0 {
+		return nil, ErrNoArrivals
+	}
 
 	bide := ev.bide
 	features := func(i int, p model.Params) []float64 {
