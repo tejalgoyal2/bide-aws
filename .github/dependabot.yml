@@ -1,11 +1,18 @@
 version: 2
+# One grouped pull request a week per ecosystem, not one per library.
 updates:
   - package-ecosystem: gomod
     directory: /
     schedule: { interval: weekly }
+    groups:
+      go: { patterns: ["*"] }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
+    groups:
+      actions: { patterns: ["*"] }
   - package-ecosystem: terraform
     directories: [/infra/bootstrap, /infra/envs/staging, /infra/envs/prod]
     schedule: { interval: weekly }
+    groups:
+      terraform: { patterns: ["*"] }

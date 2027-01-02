@@ -1,7 +1,7 @@
 # Parity: the Go scorer against bide's JavaScript scorer
 
 `reference/` holds bide's scorer exactly as it runs in production (copied from
-github.com/tejalgoyal2/bide at commit b814604, unmodified). `run.sh` scores one
+github.com/tejalgoyal2/bide at commit d62027f, unmodified). `run.sh` scores one
 service day from the same snapshot files with both, and `compare.mjs` reports
 every field of the scoreboard that differs. `generated` (a timestamp) is the
 only field ignored.

@@ -1,7 +1,8 @@
 name: plan
 # terraform plan for both environments on pull requests, posted as a comment,
 # with a read-only role. Forks get no OIDC token, so this runs only for
-# branches of this repository.
+# branches of this repository. Dependabot's runs get no secrets, so they are
+# skipped too: the test workflow still covers them.
 on:
   pull_request:
 
@@ -10,7 +11,7 @@ permissions:
 
 jobs:
   plan:
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     permissions:
       id-token: write
