@@ -36,8 +36,17 @@ type Client struct {
 }
 
 // NewClient returns a client whose requests give up after timeout.
+//
+// It speaks HTTP/1.1 on purpose. There a request that times out takes its
+// connection with it, so the next poll dials a new one. Over HTTP/2 a timeout
+// ends only the request: if the connection has gone dead it stays pooled, and
+// every poll in this container fails until the kernel gives up on it about 15
+// minutes later. Polls run one at a time, so HTTP/2 had nothing to offer.
 func NewClient(timeout time.Duration) *Client {
-	return &Client{HTTP: &http.Client{Timeout: timeout}, UserAgent: "bide-aws (open-data recorder; github.com/tejalgoyal2/bide-aws)"}
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Protocols = new(http.Protocols)
+	t.Protocols.SetHTTP1(true)
+	return &Client{HTTP: &http.Client{Timeout: timeout, Transport: t}, UserAgent: "bide-aws (open-data recorder; github.com/tejalgoyal2/bide-aws)"}
 }
 
 // Get downloads one feed and returns its raw protobuf bytes.
