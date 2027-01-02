@@ -37,3 +37,5 @@ parity/node_modules/
 parity/reference/pipeline/out/
 ml/.venv/
 ml/out/
+ml/lab/.venv/
+ml/lab/__pycache__/
