@@ -2,7 +2,6 @@ package feed
 
 import (
 	"context"
-	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -90,8 +89,8 @@ func TestDeadConnectionCostsOnePoll(t *testing.T) {
 	url := "https://" + tn.Addr().String()
 
 	c := NewClient(500 * time.Millisecond)
-	roots := srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
-	c.HTTP.Transport.(*http.Transport).TLSClientConfig = &tls.Config{RootCAs: roots}
+	// Only trust the test server; what the client offers it must stay its own.
+	c.HTTP.Transport.(*http.Transport).TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 
 	get := func() (string, error) {
 		b, err := c.Get(context.Background(), url)

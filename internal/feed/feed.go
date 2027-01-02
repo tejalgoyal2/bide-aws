@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -43,8 +44,15 @@ type Client struct {
 // every poll in this container fails until the kernel gives up on it about 15
 // minutes later. Polls run one at a time, so HTTP/2 had nothing to offer.
 func NewClient(timeout time.Duration) *Client {
-	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.Protocols = new(http.Protocols)
+	// Not a clone of http.DefaultTransport: that one already offers "h2" in its
+	// TLS settings, and the server would take it up.
+	t := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		TLSClientConfig:     &tls.Config{NextProtos: []string{"http/1.1"}},
+		TLSHandshakeTimeout: timeout,
+		IdleConnTimeout:     90 * time.Second,
+		Protocols:           new(http.Protocols),
+	}
 	t.Protocols.SetHTTP1(true)
 	return &Client{HTTP: &http.Client{Timeout: timeout, Transport: t}, UserAgent: "bide-aws (open-data recorder; github.com/tejalgoyal2/bide-aws)"}
 }
