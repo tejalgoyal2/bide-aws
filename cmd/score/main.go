@@ -22,6 +22,11 @@ import (
 	"github.com/tejalgoyal2/bide-aws/internal/svcday"
 )
 
+// A whole day has 1.9 to 3.2 million events. Below this, buses were missing
+// from the feed nearly all day, and settings fitted on what is left would carry
+// into the next three days. bide's own scorer uses the same floor.
+const minEvents = 200_000
+
 type request struct {
 	Date string `json:"date"`
 }
@@ -73,18 +78,22 @@ func main() {
 			return response{}, err
 		}
 		sum, err := score.Day(date, vp, tu, params, start, score.WithChallenger(ch))
-		if errors.Is(err, score.ErrNoArrivals) {
-			// BC Transit's fault, not the scorer's: the no-buses alarm covers it.
-			// Zero events still counts as a run, and nothing is stored.
-			m.Emit(map[string]any{"date": date, "vehicleSnapshots": len(vp), "tripSnapshots": len(tu), "skipped": err.Error()},
-				metrics.Metric{Name: "EventsScored", Unit: "Count", Value: 0})
-			return response{Date: date, Seconds: time.Since(start).Seconds()}, nil
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, score.ErrNoArrivals) {
 			return response{}, err
 		}
-		if sum == nil {
+		if err == nil && sum == nil {
 			return response{}, fmt.Errorf("nothing recorded for %s", date)
+		}
+		if err != nil || sum.Events < minEvents {
+			// BC Transit's fault, not the scorer's: the no-buses alarm covers it.
+			// It still counts as a run, and nothing is stored.
+			n := 0
+			if sum != nil {
+				n = sum.Events
+			}
+			m.Emit(map[string]any{"date": date, "vehicleSnapshots": len(vp), "tripSnapshots": len(tu), "skipped": "too few events"},
+				metrics.Metric{Name: "EventsScored", Unit: "Count", Value: float64(n)})
+			return response{Date: date, Events: n, Seconds: time.Since(start).Seconds()}, nil
 		}
 		if err := st.PutDay(ctx, date, sum); err != nil {
 			return response{}, err
